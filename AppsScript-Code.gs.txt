@@ -1,0 +1,120 @@
+/* Dar Al Loujain backend.
+   Paste this into: your PRIVATE Google Sheet > Extensions > Apps Script.
+   Do NOT upload this file to GitHub (it contains the admin password). */
+var ADMIN_USER = "admin";
+var ADMIN_PASSWORD = "PFgwSbBSn3r8";
+var PUBLIC_SHEET_ID = "1_8h23BYU2jtYqtN7OAqLQBqL40w2iUu2MuNc6P2Jssk";
+var CATS = ["word", "powerpoint", "excel"];
+var COLS = {
+  Students: ["username", "password_hash", "name", "categories", "active", "created"],
+  Lessons: ["category", "title_en", "title_ar", "link"],
+  Results: ["date", "name", "phone", "quiz_id", "quiz_title", "course", "score", "total", "percent", "passed", "status", "seconds", "lang"]
+};
+var EDIT_TABS = ["Settings", "Courses", "Books", "Articles", "Offers", "Assessments", "Quizzes", "Questions"];
+
+function setup() { Object.keys(COLS).forEach(function (n) { sheet(n); }); }
+function sheet(n) {
+  var ss = SpreadsheetApp.getActive(), s = ss.getSheetByName(n);
+  if (!s) { s = ss.insertSheet(n); s.appendRow(COLS[n]); s.setFrozenRows(1); }
+  return s;
+}
+function out(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function doGet() { return out({ ok: true, service: "Dar Al Loujain" }); }
+function doPost(e) {
+  var r;
+  try { r = route(JSON.parse(e.postData.contents)); }
+  catch (err) { r = { ok: false, error: String(err && err.message || err) }; }
+  return out(r);
+}
+function hash(s) {
+  var b = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, "dal-salt|" + s, Utilities.Charset.UTF_8);
+  return b.map(function (x) { return ("0" + (x & 255).toString(16)).slice(-2); }).join("");
+}
+function safe(s) { s = String(s == null ? "" : s); return /^[=+\-@]/.test(s) ? "'" + s : s; }
+function rows(n) {
+  var s = sheet(n), v = s.getDataRange().getValues(), h = v.shift();
+  return v.map(function (r, i) {
+    var o = { _row: i + 2 };
+    h.forEach(function (k, j) { o[k] = r[j] === "" ? "" : String(r[j]); });
+    return o;
+  }).filter(function (o) { return h.some(function (k) { return o[k] !== ""; }); });
+}
+function guard(key) {
+  var c = CacheService.getScriptCache(), n = Number(c.get(key) || 0);
+  if (n >= 8) throw new Error("Too many attempts. Try again in 10 minutes.");
+  return { fail: function () { c.put(key, String(n + 1), 600); Utilities.sleep(700); } };
+}
+function isAdmin(u, p) { var g = guard("adm"); if (u && p && String(u).toLowerCase() === ADMIN_USER && p === ADMIN_PASSWORD) return true; g.fail(); return false; }
+function student(u, p) {
+  u = String(u || "").trim().toLowerCase(); if (!u) return null;
+  var g = guard("stu_" + u), h = hash(p || "");
+  var s = rows("Students").filter(function (x) { return x.username.toLowerCase() == u && x.password_hash == h && x.active.toLowerCase() != "no"; })[0];
+  if (s) return s;
+  g.fail(); return null;
+}
+function cats(s) { return String(s.categories).toLowerCase().split(/[\s,;]+/).filter(Boolean); }
+
+function route(d) {
+  var a = d.action, s;
+  if (a == "login") { s = student(d.u, d.p); return s ? { ok: true, name: s.name, categories: cats(s) } : { ok: false, error: "bad" }; }
+  if (a == "lessons") {
+    s = student(d.u, d.p); if (!s) return { ok: false, error: "bad" };
+    var c = cats(s);
+    return { ok: true, categories: c, items: rows("Lessons").filter(function (l) { return c.indexOf(l.category.toLowerCase()) > -1; }).map(function (l) { return { category: l.category.toLowerCase(), title_en: l.title_en, title_ar: l.title_ar, link: l.link }; }) };
+  }
+  if (a == "saveResult") {
+    var r = d.r || {}, rs = sheet("Results"), nm = String(r.name || "").slice(0, 70);
+    if (rs.getLastRow() > 20000) return { ok: false, error: "full" };
+    if (!nm) return { ok: false, error: "name" };
+    rs.appendRow([Number(r.date) || Date.now(), safe(nm), safe(String(r.phone || "").slice(0, 25)), safe(String(r.quiz_id || "").slice(0, 60)), safe(String(r.quiz_title || "").slice(0, 120)), safe(String(r.course || "").slice(0, 80)), Number(r.score) || 0, Number(r.total) || 0, Number(r.percent) || 0, r.passed ? "yes" : "no", String(r.status || "").slice(0, 12), Number(r.seconds) || 0, String(r.lang || "").slice(0, 3)]);
+    return { ok: true };
+  }
+  if (!isAdmin(d.au, d.p)) return { ok: false, error: "admin" };
+  if (a == "check") return { ok: true };
+  if (a == "students") return { ok: true, items: rows("Students").map(function (x) { return { username: x.username, name: x.name, categories: cats(x), active: x.active.toLowerCase() != "no" }; }) };
+  if (a == "studentSave") {
+    var u = String(d.username || "").trim().toLowerCase();
+    if (!/^[a-z0-9._-]{2,30}$/.test(u)) return { ok: false, error: "Username: 2-30 lowercase letters, numbers, . _ -" };
+    var ss = sheet("Students"), ex = rows("Students").filter(function (x) { return x.username.toLowerCase() == u; })[0];
+    var cs = (d.categories || []).filter(function (x) { return CATS.indexOf(x) > -1; }).join(",");
+    if (ex) {
+      if (d.password) { if (String(d.password).length < 6) return { ok: false, error: "Password must be at least 6 characters." }; ss.getRange(ex._row, 2).setValue(hash(d.password)); }
+      ss.getRange(ex._row, 3, 1, 3).setValues([[safe(d.name != null ? d.name : ex.name), cs, d.active === false ? "no" : "yes"]]);
+      return { ok: true, updated: true };
+    }
+    if (!d.password || String(d.password).length < 6) return { ok: false, error: "Password must be at least 6 characters." };
+    ss.appendRow([u, hash(d.password), safe(d.name), cs, "yes", Date.now()]);
+    return { ok: true, created: true };
+  }
+  if (a == "studentDelete") {
+    var st = rows("Students").filter(function (x) { return x.username.toLowerCase() == String(d.username).toLowerCase(); })[0];
+    if (st) sheet("Students").deleteRow(st._row);
+    return { ok: true };
+  }
+  if (a == "lessonsAll") return { ok: true, items: rows("Lessons") };
+  if (a == "lessonAdd") {
+    var cat = String(d.category || "").toLowerCase();
+    if (CATS.indexOf(cat) < 0) return { ok: false, error: "Bad category" };
+    if (!/^https:\/\//.test(String(d.link || ""))) return { ok: false, error: "The link must start with https://" };
+    sheet("Lessons").appendRow([cat, safe(d.title_en), safe(d.title_ar), String(d.link).trim()]);
+    return { ok: true };
+  }
+  if (a == "lessonDelete" || a == "resultDelete") {
+    var sh = sheet(a == "lessonDelete" ? "Lessons" : "Results"), rw = Number(d.row);
+    if (rw >= 2 && rw <= sh.getLastRow()) sh.deleteRow(rw);
+    return { ok: true };
+  }
+  if (a == "results") return { ok: true, items: rows("Results").reverse() };
+  if (a == "sheetGet" || a == "sheetSet") {
+    if (EDIT_TABS.indexOf(d.tab) < 0) return { ok: false, error: "Bad tab" };
+    var ps = SpreadsheetApp.openById(PUBLIC_SHEET_ID).getSheetByName(d.tab);
+    if (!ps) return { ok: false, error: "Tab not found in your public sheet: " + d.tab };
+    var n = ps.getLastColumn();
+    if (a == "sheetGet") { var v = ps.getDataRange().getDisplayValues(); return { ok: true, header: v[0], rows: v.slice(1) }; }
+    var data = (d.rows || []).slice(0, 2000).map(function (r) { var o = []; for (var i = 0; i < n; i++) o.push(String(r[i] == null ? "" : r[i])); return o; });
+    if (ps.getLastRow() > 1) ps.getRange(2, 1, ps.getLastRow() - 1, n).clearContent();
+    if (data.length) { var rg = ps.getRange(2, 1, data.length, n); rg.setNumberFormat("@"); rg.setValues(data); }
+    return { ok: true };
+  }
+  return { ok: false, error: "Unknown action" };
+}
